@@ -1,4 +1,6 @@
+import calendar
 from datetime import date, datetime, time
+from io import BytesIO
 import sqlite3
 import pandas as pd
 import streamlit as st
@@ -22,6 +24,7 @@ LEAD_STATUSES = [
     "Converted",
     "Closed",
 ]
+APPT_STATUSES = ["Scheduled", "Completed", "Rescheduled", "Cancelled"]
 
 
 def get_conn():
@@ -64,6 +67,40 @@ def init_db():
         """
     )
     conn.commit()
+
+    # Seed initial sowmiya schedule item if tables are completely empty
+    lead_count = cur.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
+    appt_count = cur.execute("SELECT COUNT(*) FROM appointments").fetchone()[0]
+    if lead_count == 0 and appt_count == 0:
+        cur.execute(
+            """
+            INSERT INTO leads (
+                name, email, mobile, location, lead_source,
+                interested_products, status, created_at, notes
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'Appointment Scheduled', ?, ?)
+            """,
+            (
+                "Sowmiya",
+                "",
+                "9000000000",
+                "Vaniyambadi",
+                "Self-Source",
+                "Equity + MF",
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "Seeded from OneView My Schedule (Dec 24, 2026)",
+            ),
+        )
+        seeded_lead_id = cur.lastrowid
+        cur.execute(
+            """
+            INSERT INTO appointments (lead_id, appt_date, appt_time, mode, status, agenda)
+            VALUES (?, '2026-12-24', '18:24', 'Call', 'Scheduled', 'Client consultation')
+            """,
+            (seeded_lead_id,),
+        )
+        conn.commit()
+
     conn.close()
 
 
@@ -168,6 +205,23 @@ def load_appointments_df():
     """
     df = pd.read_sql_query(query, conn)
     conn.close()
+    if df.empty:
+        return df
+
+    now_ts = pd.Timestamp.now()
+    appt_dt = pd.to_datetime(
+        df["appt_date"] + " " + df["appt_time"],
+        format="%Y-%m-%d %H:%M",
+        errors="coerce",
+    )
+    df["appt_datetime"] = appt_dt
+    df["is_overdue"] = (appt_dt < now_ts) & (
+        df["status"].isin(["Scheduled", "Rescheduled"])
+    )
+    delta = now_ts - appt_dt
+    df["overdue_days"] = (delta.dt.total_seconds() / 86400.0).apply(
+        lambda x: round(x, 1) if pd.notna(x) and x > 0 else 0.0
+    )
     return df
 
 
@@ -180,6 +234,47 @@ def update_appointment_status(appt_id, new_status):
     )
     conn.commit()
     conn.close()
+
+
+def to_csv_bytes(df):
+    export_df = df.copy()
+    for col in export_df.select_dtypes(include=["category"]).columns:
+        export_df[col] = export_df[col].astype(str)
+    return export_df.to_csv(index=False).encode("utf-8-sig")
+
+
+def to_excel_bytes(df, sheet_name="Report"):
+    export_df = df.copy()
+    for col in export_df.select_dtypes(include=["category"]).columns:
+        export_df[col] = export_df[col].astype(str)
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        export_df.to_excel(writer, index=False, sheet_name=sheet_name[:31])
+    output.seek(0)
+    return output.getvalue()
+
+
+def render_export_buttons(df, base_filename, sheet_name, key_prefix):
+    today_str = date.today().isoformat()
+    col_csv, col_xlsx, _ = st.columns([1.2, 1.2, 3.6])
+    with col_csv:
+        st.download_button(
+            label="Export CSV",
+            data=to_csv_bytes(df),
+            file_name=f"{base_filename}_{today_str}.csv",
+            mime="text/csv",
+            key=f"{key_prefix}_csv",
+            disabled=df.empty,
+        )
+    with col_xlsx:
+        st.download_button(
+            label="Export Excel",
+            data=to_excel_bytes(df, sheet_name=sheet_name),
+            file_name=f"{base_filename}_{today_str}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"{key_prefix}_xlsx",
+            disabled=df.empty,
+        )
 
 
 def render_add_new_lead():
@@ -293,27 +388,32 @@ def render_ageing_report(leads_df):
     st.bar_chart(active_df["age_bucket"].value_counts().reindex(buckets, fill_value=0))
 
     selected_bucket = st.selectbox("Filter by Ageing Bucket", ["All"] + buckets)
-    view_df = (
+    raw_view = (
         active_df
         if selected_bucket == "All"
         else active_df[active_df["age_bucket"] == selected_bucket]
     )
-    st.dataframe(
-        view_df[
-            [
-                "id",
-                "name",
-                "mobile",
-                "location",
-                "lead_source",
-                "interested_products",
-                "status",
-                "age_days",
-                "age_bucket",
-            ]
-        ].sort_values(by="age_days", ascending=False),
-        use_container_width=True,
+    view_df = raw_view[
+        [
+            "id",
+            "name",
+            "mobile",
+            "location",
+            "lead_source",
+            "interested_products",
+            "status",
+            "age_days",
+            "age_bucket",
+        ]
+    ].sort_values(by="age_days", ascending=False)
+
+    render_export_buttons(
+        df=view_df,
+        base_filename="ageing_report",
+        sheet_name="Ageing Report",
+        key_prefix="ageing_export",
     )
+    st.dataframe(view_df, use_container_width=True)
 
 
 def render_my_leads(leads_df):
@@ -342,23 +442,28 @@ def render_my_leads(leads_df):
         )
         filtered = filtered[mask]
 
-    st.dataframe(
-        filtered[
-            [
-                "id",
-                "name",
-                "email",
-                "mobile",
-                "location",
-                "lead_source",
-                "interested_products",
-                "status",
-                "age_days",
-                "notes",
-            ]
-        ],
-        use_container_width=True,
+    leads_view_df = filtered[
+        [
+            "id",
+            "name",
+            "email",
+            "mobile",
+            "location",
+            "lead_source",
+            "interested_products",
+            "status",
+            "age_days",
+            "notes",
+        ]
+    ]
+
+    render_export_buttons(
+        df=leads_view_df,
+        base_filename="my_leads",
+        sheet_name="My Leads",
+        key_prefix="my_leads_export",
     )
+    st.dataframe(leads_view_df, use_container_width=True)
 
     st.markdown("#### Quick Status & Notes Update")
     lead_options = {
@@ -383,63 +488,181 @@ def render_my_leads(leads_df):
         st.rerun()
 
 
+def render_schedule_calendar(appt_df):
+    st.markdown("#### My Schedule Calendar")
+    today = date.today()
+    c1, c2 = st.columns(2)
+    sel_year = c1.number_input(
+        "Year", min_value=2024, max_value=2035, value=today.year, step=1
+    )
+    sel_month = c2.selectbox(
+        "Month",
+        list(range(1, 13)),
+        index=today.month - 1,
+        format_func=lambda m: calendar.month_name[m],
+    )
+
+    events_by_day = {}
+    if not appt_df.empty:
+        for _, r in appt_df.iterrows():
+            d_str = str(r["appt_date"])
+            if d_str.startswith(f"{int(sel_year):04d}-{int(sel_month):02d}-"):
+                day_num = int(d_str.split("-")[2])
+                events_by_day.setdefault(day_num, []).append(
+                    f"{r['appt_time']} {r['lead_name']} ({r['status']})"
+                )
+
+    cal_obj = calendar.Calendar(firstweekday=6)  # Sunday first, matching OneView
+    month_weeks = cal_obj.monthdayscalendar(int(sel_year), int(sel_month))
+
+    grid_rows = []
+    for week in month_weeks:
+        row_dict = {}
+        for idx, day_num in enumerate(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]):
+            d_val = week[idx]
+            if d_val == 0:
+                row_dict[day_num] = ""
+            else:
+                ev_list = events_by_day.get(d_val, [])
+                if ev_list:
+                    row_dict[day_num] = f"{d_val}\n• " + "\n• ".join(ev_list)
+                else:
+                    row_dict[day_num] = str(d_val)
+        grid_rows.append(row_dict)
+
+    st.dataframe(pd.DataFrame(grid_rows), use_container_width=True, hide_index=True)
+
+    schedule_cols = [
+        "appt_id",
+        "appt_date",
+        "appt_time",
+        "lead_name",
+        "lead_mobile",
+        "lead_location",
+        "mode",
+        "status",
+        "agenda",
+        "is_overdue",
+    ]
+    schedule_view = appt_df[schedule_cols] if not appt_df.empty else pd.DataFrame(columns=schedule_cols)
+    render_export_buttons(
+        df=schedule_view,
+        base_filename="my_schedule",
+        sheet_name="My Schedule",
+        key_prefix="my_schedule_export",
+    )
+    if not appt_df.empty:
+        st.dataframe(schedule_view, use_container_width=True)
+
+
+def render_overdue_meetings(appt_df):
+    st.markdown("#### Overdue Meetings")
+    if appt_df.empty:
+        st.info("No appointments found.")
+        return
+
+    overdue_df = appt_df[appt_df["is_overdue"]].copy()
+    if overdue_df.empty:
+        st.success("No overdue meetings right now.")
+        return
+
+    st.warning(f"You have {len(overdue_df)} overdue meeting(s) requiring follow-up.")
+    overdue_cols = [
+        "appt_id",
+        "lead_name",
+        "lead_mobile",
+        "lead_location",
+        "interested_products",
+        "appt_date",
+        "appt_time",
+        "overdue_days",
+        "mode",
+        "status",
+        "agenda",
+    ]
+    overdue_view = overdue_df[overdue_cols].sort_values(by="overdue_days", ascending=False)
+
+    render_export_buttons(
+        df=overdue_view,
+        base_filename="overdue_meetings",
+        sheet_name="Overdue Meetings",
+        key_prefix="overdue_meetings_export",
+    )
+    st.dataframe(overdue_view, use_container_width=True)
+
+
 def render_my_appointments(leads_df):
     st.subheader("My Appointments")
     if leads_df.empty:
         st.info("Add a lead first before scheduling an appointment.")
         return
 
-    with st.form("schedule_appointment_form"):
-        lead_map = {
-            f"#{row['id']} - {row['name']} ({row['mobile']})": int(row["id"])
-            for _, row in leads_df.iterrows()
-        }
-        c1, c2, c3 = st.columns(3)
-        selected_lead_label = c1.selectbox("Lead", list(lead_map.keys()))
-        appt_date = c2.date_input("Appointment Date", value=date.today())
-        appt_time = c3.time_input("Appointment Time", value=time(10, 30))
-
-        c4, c5 = st.columns(2)
-        mode = c4.selectbox("Meeting Mode", ["Call", "In-Person", "Video / Meet"])
-        status = c5.selectbox(
-            "Appointment Status", ["Scheduled", "Completed", "Rescheduled", "Cancelled"]
-        )
-        agenda = st.text_input("Agenda / Product Discussion")
-
-        if st.form_submit_button("Book Appointment", type="primary"):
-            add_appointment(
-                lead_id=lead_map[selected_lead_label],
-                appt_date=appt_date,
-                appt_time=appt_time,
-                mode=mode,
-                status=status,
-                agenda=agenda,
-            )
-            st.success("Appointment booked.")
-            st.rerun()
-
-    st.divider()
     appt_df = load_appointments_df()
-    if appt_df.empty:
-        st.info("No appointments scheduled yet.")
-        return
+    overdue_count = int(appt_df["is_overdue"].sum()) if not appt_df.empty else 0
+    total_count = len(appt_df)
 
-    st.dataframe(appt_df, use_container_width=True)
-
-    appt_labels = {
-        f"Appt #{r['appt_id']} | {r['appt_date']} {r['appt_time']} - {r['lead_name']} [{r['status']}]": int(
-            r["appt_id"]
-        )
-        for _, r in appt_df.iterrows()
-    }
-    sel_appt = st.selectbox("Update Appointment Status", list(appt_labels.keys()))
-    new_appt_status = st.selectbox(
-        "New Status", ["Scheduled", "Completed", "Rescheduled", "Cancelled"]
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Total Appointments", total_count)
+    m2.metric("Overdue Meetings", overdue_count)
+    upcoming_count = (
+        int((~appt_df["is_overdue"] & appt_df["status"].isin(["Scheduled", "Rescheduled"])).sum())
+        if not appt_df.empty
+        else 0
     )
-    if st.button("Save Appointment Status"):
-        update_appointment_status(appt_labels[sel_appt], new_appt_status)
-        st.success("Appointment status updated.")
-        st.rerun()
+    m3.metric("Upcoming Open", upcoming_count)
+
+    tab_cal, tab_overdue, tab_book = st.tabs(
+        ["1) My Schedule Calendar", "2) Overdue Meetings", "Book / Update Appointment"]
+    )
+
+    with tab_cal:
+        render_schedule_calendar(appt_df)
+
+    with tab_overdue:
+        render_overdue_meetings(appt_df)
+
+    with tab_book:
+        with st.form("schedule_appointment_form"):
+            lead_map = {
+                f"#{row['id']} - {row['name']} ({row['mobile']})": int(row["id"])
+                for _, row in leads_df.iterrows()
+            }
+            c1, c2, c3 = st.columns(3)
+            selected_lead_label = c1.selectbox("Lead", list(lead_map.keys()))
+            appt_date = c2.date_input("Appointment Date", value=date.today())
+            appt_time = c3.time_input("Appointment Time", value=time(10, 30))
+
+            c4, c5 = st.columns(2)
+            mode = c4.selectbox("Meeting Mode", ["Call", "In-Person", "Video / Meet"])
+            status = c5.selectbox("Appointment Status", APPT_STATUSES)
+            agenda = st.text_input("Agenda / Product Discussion")
+
+            if st.form_submit_button("Book Appointment", type="primary"):
+                add_appointment(
+                    lead_id=lead_map[selected_lead_label],
+                    appt_date=appt_date,
+                    appt_time=appt_time,
+                    mode=mode,
+                    status=status,
+                    agenda=agenda,
+                )
+                st.success("Appointment booked.")
+                st.rerun()
+
+        if not appt_df.empty:
+            st.divider()
+            appt_labels = {
+                f"Appt #{r['appt_id']} | {r['appt_date']} {r['appt_time']} - {r['lead_name']} [{r['status']}]": int(
+                    r["appt_id"]
+                )
+                for _, r in appt_df.iterrows()
+            }
+            sel_appt = st.selectbox("Update Appointment Status", list(appt_labels.keys()))
+            new_appt_status = st.selectbox("New Status", APPT_STATUSES)
+            if st.button("Save Appointment Status"):
+                update_appointment_status(appt_labels[sel_appt], new_appt_status)
+                st.success("Appointment status updated.")
+                st.rerun()
 
 
 def main():
